@@ -80,7 +80,13 @@ namespace easynav
         cloud_v_msg_.header.stamp = get_node()->now();
         cloud_v_pub_->publish(cloud_v_msg_);
 
-        double height = min_z[2] + (max_z[2] - min_z[2]) / 2.0; 
+        double height = min_z[2] + (max_z[2] - min_z[2]) / 2.0;
+
+        // Without points in the vertical window, getMinMax3D leaves +/-FLT_MAX and the height is
+        // not finite; the planner would then produce a non-finite path. Keep the current altitude.
+        if (z_filtered.empty() || !std::isfinite(height)) {
+            height = robot_pose.pose.pose.position.z;
+        }
 
         if(std::abs(height) < safety_vertical_){
             RCLCPP_WARN(get_node()->get_logger(), 

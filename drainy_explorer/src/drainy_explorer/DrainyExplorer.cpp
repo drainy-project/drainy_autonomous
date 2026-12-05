@@ -99,6 +99,9 @@ namespace easynav
         goal_pose.pose.position.x = goal[0];
         goal_pose.pose.position.y = goal[1];
         goal_pose.pose.orientation = setYaw(goal[2]);
+        // Send only the new goal: EasyNav navigates the list in order, so keeping the
+        // previous (already reached) goals would send the robot back to the first one.
+        goals_.goals.clear();
         goals_.goals.push_back(goal_pose);
         gm_client_->send_goals(goals_);
         RCLCPP_INFO(get_logger(), "Goal sent at X:= %lf Y:= %lf", goal[0], goal[1]);
@@ -134,6 +137,25 @@ namespace easynav
           }
 
           // TO DO service in IDLE state to decide
+
+          // Do not send the first goal until EasyNav's /easynav_control publisher has been
+          // discovered (plus a short margin): otherwise its ACCEPT is lost and the
+          // GoalManagerClient later rejects the FEEDBACK messages as unexpected.
+          if (!easynav_ready_) {
+            const auto now_steady = std::chrono::steady_clock::now();
+            if (count_publishers("/easynav_control") < 2) {
+              RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
+                "Waiting for EasyNav on /easynav_control");
+              easynav_seen_ = false;
+              break;
+            }
+            if (!easynav_seen_) {
+              easynav_seen_ = true;
+              easynav_seen_time_ = now_steady;
+            }
+            if (now_steady - easynav_seen_time_ < std::chrono::seconds(1)) {break;}
+            easynav_ready_ = true;
+          }
 
           if (find_goal() && !completed_){
             RCLCPP_INFO(get_logger(), "Exploration has been activated");

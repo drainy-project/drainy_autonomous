@@ -142,6 +142,13 @@ class DrainyExplorer : public rclcpp::Node
     /// True once the exploration has finished, to avoid restarting it.
     bool completed_ {false};
 
+    /// True once EasyNav's /easynav_control publisher has been discovered for long enough.
+    bool easynav_ready_ {false};
+
+    /// True while EasyNav's publisher is visible; easynav_seen_time_ is when it appeared.
+    bool easynav_seen_ {false};
+    std::chrono::steady_clock::time_point easynav_seen_time_;
+
     /// Number of cycles spent waiting for the goal to be accepted.
     size_t send_retries_ {0};
 
