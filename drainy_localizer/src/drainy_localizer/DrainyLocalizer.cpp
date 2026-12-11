@@ -1,5 +1,7 @@
 // Copyright 2026 Intelligent Robotics Lab
 
+#include <cmath>
+
 #include "drainy_localizer/DrainyLocalizer.hpp"
 
 namespace easynav
@@ -39,29 +41,50 @@ namespace easynav
         auto node = get_node();
         const std::string & plugin_name = this->get_plugin_name();
 
-        double x_init, y_init, z_init, yaw_init;
+        double x_init = 0.0, y_init = 0.0, z_init = 0.0, yaw_init = 0.0;
 
         node->declare_parameter(plugin_name + ".initial_pose.x", x_init);
         node->declare_parameter(plugin_name + ".initial_pose.y", y_init);
         node->declare_parameter(plugin_name + ".initial_pose.z", z_init);
         node->declare_parameter(plugin_name + ".initial_pose.yaw", yaw_init);
+        node->declare_parameter(plugin_name + ".odom_topic", odom_topic_);
+        node->declare_parameter(plugin_name + ".vision_source_topic", vision_source_topic_);
+        node->declare_parameter(plugin_name + ".vision_pose_topic", vision_pose_topic_);
 
         node->get_parameter(plugin_name + ".initial_pose.x", x_init);
         node->get_parameter(plugin_name + ".initial_pose.y", y_init);
         node->get_parameter(plugin_name + ".initial_pose.z", z_init);
         node->get_parameter(plugin_name + ".initial_pose.yaw", yaw_init);
+        node->get_parameter(plugin_name + ".odom_topic", odom_topic_);
+        node->get_parameter(plugin_name + ".vision_source_topic", vision_source_topic_);
+        node->get_parameter(plugin_name + ".vision_pose_topic", vision_pose_topic_);
 
         RCLCPP_INFO(node->get_logger(), "%s plugin has been initialized", plugin_name.c_str());
 
         auto qos = rclcpp::QoS(rclcpp::KeepLast(10)).best_effort();
 
+        // Drone odometry (autopilot estimate): this is the pose inserted into EasyNav.
         odom_sub_ = node->create_subscription<nav_msgs::msg::Odometry>(
-            "/genz/odometry", qos,
+            odom_topic_, qos,
             [this](nav_msgs::msg::Odometry::UniquePtr msg) {
                 odom_msg_ = *msg;
                 last_input_time_ = odom_msg_.header.stamp;
                 odom_pub_->publish(odom_msg_);
             });
+        RCLCPP_INFO(node->get_logger(), "Robot pose taken from %s", odom_topic_.c_str());
+
+        // LiDAR odometry (GenZ-ICP): sent to the autopilot as external vision.
+        if (!vision_pose_topic_.empty()) {
+            vision_pose_pub_ = node->create_publisher<geometry_msgs::msg::PoseStamped>(
+                vision_pose_topic_, 10);
+            vision_source_sub_ = node->create_subscription<nav_msgs::msg::Odometry>(
+                vision_source_topic_, qos,
+                [this](nav_msgs::msg::Odometry::UniquePtr msg) {
+                    publish_vision_pose(*msg);
+                });
+            RCLCPP_INFO(node->get_logger(), "Odometry from %s sent as external vision to %s",
+                vision_source_topic_.c_str(), vision_pose_topic_.c_str());
+        }
 
         path_pub_ = node->create_publisher<nav_msgs::msg::Path>(
             node->get_name() + std::string("/") + plugin_name + "/trajectory", 10);
@@ -72,6 +95,27 @@ namespace easynav
         tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(get_node());
 
         set_init_pose(x_init, y_init, z_init, yaw_init);
+    }
+
+    void DrainyLocalizer::publish_vision_pose(const nav_msgs::msg::Odometry & odom)
+    {
+        if (!vision_pose_pub_) {
+            return;
+        }
+
+        const auto & p = odom.pose.pose.position;
+        const auto & q = odom.pose.pose.orientation;
+        for (double v : {p.x, p.y, p.z, q.x, q.y, q.z, q.w}) {
+            if (!std::isfinite(v)) {
+                return;
+            }
+        }
+
+        geometry_msgs::msg::PoseStamped vision;
+        vision.header.stamp = odom.header.stamp;
+        vision.header.frame_id = RTTFBuffer::getInstance()->get_tf_info().map_frame;
+        vision.pose = odom.pose.pose;
+        vision_pose_pub_->publish(vision);
     }
 
     void DrainyLocalizer::set_init_pose(double x, double y, double z, double yaw)
@@ -197,12 +241,7 @@ namespace easynav
         odom_msg.pose.pose.position.z = odom_tf_.getOrigin().z();
         odom_msg.pose.pose.orientation = tf2::toMsg(odom_tf_.getRotation());
 
-        odom_msg.twist.twist.linear.x = 0.0;
-        odom_msg.twist.twist.linear.y = 0.0;
-        odom_msg.twist.twist.linear.z = 0.0;
-        odom_msg.twist.twist.angular.x = 0.0;
-        odom_msg.twist.twist.angular.y = 0.0;
-        odom_msg.twist.twist.angular.z = 0.0;
+        odom_msg.twist = odom_msg_.twist;
 
         return odom_msg;
     }

@@ -19,6 +19,7 @@
 
 #include "nav_msgs/msg/odometry.hpp"
 #include "geometry_msgs/msg/pose.hpp"
+#include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav_msgs/msg/path.hpp"
 
 namespace easynav
@@ -27,10 +28,15 @@ namespace easynav
 /**
  * @brief EasyNav localizer plugin for the Drainy robot.
  *
- * Takes the robot pose from an external odometry source and exposes it to the
+ * Takes the robot pose from the odometry estimated by the drone autopilot
+ * (/mavros/mavros/local_position/odom by default) and exposes it to the
  * navigation system as "robot_pose". It also publishes the map -> odom and
  * odom -> base frame transforms, a copy of the odometry and the trajectory
  * followed by the robot.
+ *
+ * Separately, the LiDAR odometry (/genz/odometry by default) is sent to the
+ * autopilot as external vision (/mavros/mavros/vision_pose/pose by default),
+ * so that PX4 can fly without GPS.
  */
 class DrainyLocalizer : public LocalizerMethodBase
 {
@@ -51,8 +57,9 @@ class DrainyLocalizer : public LocalizerMethodBase
     /**
      * @brief Initializes the localizer plugin.
      *
-     * Declares and reads the initial pose parameters, creates the odometry
-     * subscription, the trajectory and odometry publishers and the TF broadcaster,
+     * Declares and reads the initial pose and topic parameters, creates the
+     * drone odometry subscription, the external vision subscription and
+     * publisher, the trajectory and odometry publishers and the TF broadcaster,
      * and stores the initial pose.
      */
     void on_initialize() override;
@@ -123,14 +130,23 @@ class DrainyLocalizer : public LocalizerMethodBase
      * @brief Builds an odometry message from the latest robot pose.
      *
      * The message is expressed in the odom frame with the robot base frame as
-     * child, and its twist is set to zero. Also updates odom_tf_.
+     * child, and keeps the twist of the drone odometry. Also updates odom_tf_.
      *
      * @return Odometry message with the current robot pose.
      */
     nav_msgs::msg::Odometry get_odom(void);
 
-    /// Subscription to the external odometry source.
+    /// Subscription to the drone odometry, used as robot pose.
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+
+    /// Topic of the drone odometry (autopilot estimate) used as robot pose.
+    std::string odom_topic_{"/mavros/mavros/local_position/odom"};
+
+    /// Subscription to the odometry sent to the autopilot as external vision.
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr vision_source_sub_;
+
+    /// Topic of the odometry sent to the autopilot as external vision (LiDAR odometry).
+    std::string vision_source_topic_{"/genz/odometry"};
 
     /// Trajectory followed by the robot, as the list of poses received so far.
     nav_msgs::msg::Path trajectory_;
@@ -138,10 +154,27 @@ class DrainyLocalizer : public LocalizerMethodBase
     /// Publisher of the robot trajectory (trajectory_).
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
 
-    /// Publisher that republishes the received odometry.
+    /// Publisher that republishes the received drone odometry.
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
 
-    /// Last odometry message received.
+    /**
+     * @brief Sends an odometry message to the autopilot as external vision.
+     *
+     * Publishes its pose as a PoseStamped in the map frame (ENU), with the same stamp.
+     * Poses with non-finite values are dropped, so that an odometry failure never
+     * reaches the autopilot estimator.
+     *
+     * @param odom Odometry message to send.
+     */
+    void publish_vision_pose(const nav_msgs::msg::Odometry & odom);
+
+    /// Publisher of the odometry pose as external vision for the autopilot (MAVROS vision_pose).
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr vision_pose_pub_;
+
+    /// Topic where the external vision pose is published. Empty disables it.
+    std::string vision_pose_topic_{"/mavros/mavros/vision_pose/pose"};
+
+    /// Last drone odometry message received.
     nav_msgs::msg::Odometry odom_msg_;
 
     /// Initial pose of the robot, read from the plugin parameters.
@@ -150,7 +183,7 @@ class DrainyLocalizer : public LocalizerMethodBase
     /// Latest robot pose as a transform, updated in get_odom().
     tf2::Transform odom_tf_{tf2::Transform::getIdentity()};
 
-    /// Timestamp of the last odometry message, used to stamp the published transforms.
+    /// Timestamp of the last drone odometry message, used to stamp the published transforms.
     rclcpp::Time last_input_time_;
 
     /// Broadcaster used to publish transforms to TF.
