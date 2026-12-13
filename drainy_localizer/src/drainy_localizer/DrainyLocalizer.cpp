@@ -50,6 +50,9 @@ namespace easynav
         node->declare_parameter(plugin_name + ".odom_topic", odom_topic_);
         node->declare_parameter(plugin_name + ".vision_source_topic", vision_source_topic_);
         node->declare_parameter(plugin_name + ".vision_pose_topic", vision_pose_topic_);
+        node->declare_parameter(plugin_name + ".vision_max_speed", vision_max_speed_);
+        node->declare_parameter(plugin_name + ".vision_max_reject_time", vision_max_reject_time_);
+        node->declare_parameter(plugin_name + ".vision_gravity_align", vision_gravity_align_);
 
         node->get_parameter(plugin_name + ".initial_pose.x", x_init);
         node->get_parameter(plugin_name + ".initial_pose.y", y_init);
@@ -58,6 +61,9 @@ namespace easynav
         node->get_parameter(plugin_name + ".odom_topic", odom_topic_);
         node->get_parameter(plugin_name + ".vision_source_topic", vision_source_topic_);
         node->get_parameter(plugin_name + ".vision_pose_topic", vision_pose_topic_);
+        node->get_parameter(plugin_name + ".vision_max_speed", vision_max_speed_);
+        node->get_parameter(plugin_name + ".vision_max_reject_time", vision_max_reject_time_);
+        node->get_parameter(plugin_name + ".vision_gravity_align", vision_gravity_align_);
 
         RCLCPP_INFO(node->get_logger(), "%s plugin has been initialized", plugin_name.c_str());
 
@@ -68,6 +74,7 @@ namespace easynav
             odom_topic_, qos,
             [this](nav_msgs::msg::Odometry::UniquePtr msg) {
                 odom_msg_ = *msg;
+                has_odom_ = true;
                 last_input_time_ = odom_msg_.header.stamp;
                 odom_pub_->publish(odom_msg_);
             });
@@ -111,11 +118,84 @@ namespace easynav
             }
         }
 
+        // The odometry may jump for a moment when the sensor only sees a flat wall. A pose that
+        // would need an impossible speed is not sent, unless the jump lasts too long.
+        const rclcpp::Time stamp(odom.header.stamp, RCL_ROS_TIME);
+        if (vision_max_speed_ > 0.0 && has_last_vision_) {
+            const double dt = (stamp - last_vision_stamp_).seconds();
+            const double distance = std::hypot(
+                p.x - last_vision_position_.x, p.y - last_vision_position_.y,
+                p.z - last_vision_position_.z);
+            if (dt >= 0.0 && dt < vision_max_reject_time_ &&
+                distance > vision_max_speed_ * dt + vision_jump_margin_)
+            {
+                RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+                    "Odometry jump of %.2f m in %.2f s: not sent as external vision",
+                    distance, dt);
+                return;
+            }
+        }
+        last_vision_stamp_ = stamp;
+        last_vision_position_ = p;
+        has_last_vision_ = true;
+
+        // The odometry starts at the pose that the robot has on the ground, which is not level.
+        // Its roll and pitch with respect to gravity come from the attitude of the autopilot
+        // and are refined until the robot starts to move.
+        tf2::Quaternion q_src(q.x, q.y, q.z, q.w);
+        const tf2::Vector3 p_src(p.x, p.y, p.z);
+        tf2::Quaternion alignment = tf2::Quaternion::getIdentity();
+        if (vision_gravity_align_) {
+            if (!align_frozen_) {
+                if (!has_odom_) {
+                    return;
+                }
+                const bool at_start = p_src.length() < vision_align_distance_;
+                if (at_start || align_samples_ == 0) {
+                    tf2::Quaternion q_attitude;
+                    tf2::fromMsg(odom_msg_.pose.pose.orientation, q_attitude);
+                    double roll, pitch, yaw;
+                    tf2::Matrix3x3(q_attitude * q_src.inverse()).getRPY(roll, pitch, yaw);
+                    ++align_samples_;
+                    const double gain = 1.0 / std::min(align_samples_, 20);
+                    align_roll_ += gain * (roll - align_roll_);
+                    align_pitch_ += gain * (pitch - align_pitch_);
+                }
+                if (!at_start) {
+                    align_frozen_ = true;
+                    RCLCPP_INFO(get_node()->get_logger(),
+                        "External vision aligned with gravity: roll %.2f deg, pitch %.2f deg",
+                        align_roll_ * 180.0 / M_PI, align_pitch_ * 180.0 / M_PI);
+                }
+            }
+            alignment.setRPY(align_roll_, align_pitch_, 0.0);
+        }
+        const tf2::Vector3 p_aligned = tf2::quatRotate(alignment, p_src);
+        const tf2::Quaternion q_aligned = (alignment * q_src).normalized();
+
+        const auto & tf_info = RTTFBuffer::getInstance()->get_tf_info();
         geometry_msgs::msg::PoseStamped vision;
         vision.header.stamp = odom.header.stamp;
-        vision.header.frame_id = RTTFBuffer::getInstance()->get_tf_info().map_frame;
-        vision.pose = odom.pose.pose;
+        vision.header.frame_id = tf_info.map_frame;
+        vision.pose.position.x = p_aligned.x();
+        vision.pose.position.y = p_aligned.y();
+        vision.pose.position.z = p_aligned.z();
+        vision.pose.orientation = tf2::toMsg(q_aligned);
         vision_pose_pub_->publish(vision);
+
+        // Frame of the odometry (and of its point cloud map) in the map frame
+        const std::string & source_frame = odom.header.frame_id;
+        if (!source_frame.empty() && source_frame != tf_info.map_frame &&
+            source_frame != tf_info.odom_frame)
+        {
+            geometry_msgs::msg::TransformStamped tf_msg;
+            tf_msg.header.stamp = odom.header.stamp;
+            tf_msg.header.frame_id = tf_info.map_frame;
+            tf_msg.child_frame_id = source_frame;
+            tf_msg.transform.rotation = tf2::toMsg(alignment);
+            RTTFBuffer::getInstance()->setTransform(tf_msg, "easynav", false);
+            tf_broadcaster_->sendTransform(tf_msg);
+        }
     }
 
     void DrainyLocalizer::set_init_pose(double x, double y, double z, double yaw)

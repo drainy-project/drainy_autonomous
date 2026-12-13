@@ -19,12 +19,20 @@ namespace easynav
         node->declare_parameter(plugin_name + ".z_gain", z_gain_);
         node->declare_parameter(plugin_name + ".yaw_gain", yaw_gain_);
         node->declare_parameter(plugin_name + ".safety_radius", safety_radius_);
+        node->declare_parameter(plugin_name + ".max_angular_vel", vel_angular_max_);
+        node->declare_parameter(plugin_name + ".yaw_limit", yaw_limit_);
+        node->declare_parameter(plugin_name + ".lookahead", lookahead_);
+        node->declare_parameter(plugin_name + ".front_stop", front_stop_);
 
         node->get_parameter(plugin_name + ".x_gain", x_gain_);
         node->get_parameter(plugin_name + ".y_gain", y_gain_);
         node->get_parameter(plugin_name + ".z_gain", z_gain_);
         node->get_parameter(plugin_name + ".yaw_gain", yaw_gain_);
         node->get_parameter(plugin_name + ".safety_radius", safety_radius_);
+        node->get_parameter(plugin_name + ".max_angular_vel", vel_angular_max_);
+        node->get_parameter(plugin_name + ".yaw_limit", yaw_limit_);
+        node->get_parameter(plugin_name + ".lookahead", lookahead_);
+        node->get_parameter(plugin_name + ".front_stop", front_stop_);
 
         cloud_h_pub_ = node->create_publisher<sensor_msgs::msg::PointCloud2>(
             node->get_name() + std::string("/") + plugin_name + "/cloud_detection/horizontal", 
@@ -54,15 +62,16 @@ namespace easynav
         const auto & filtered = PointPerceptionsOpsView(perceptions)
             .filter({-detection_limit_, -detection_limit_, -0.1,},
                 {detection_limit_, detection_limit_, 0.1,})
-            .fuse(tf_info.map_frame)
-            .collapse({NAN, NAN, robot_pose.pose.pose.position.z})
+            // In the robot frame (x forward, y left): the limits below are distances to the robot
+            .fuse(tf_info.robot_frame)
+            .collapse({NAN, NAN, 0.0})
             .downsample(0.1)
             .as_points();
 
         Eigen::Vector4f min_xy, max_xy;
         pcl::getMinMax3D(filtered, min_xy, max_xy);
         pcl::toROSMsg(filtered, cloud_h_msg_);
-        cloud_h_msg_.header.frame_id = tf_info.map_frame;
+        cloud_h_msg_.header.frame_id = tf_info.robot_frame;
         cloud_h_msg_.header.stamp = get_node()->now();
         cloud_h_pub_->publish(cloud_h_msg_);
 
@@ -124,6 +133,55 @@ namespace easynav
             return;
         }
 
+        // The depth camera does not see closer than about 0.3 m nor to the sides, so an obstacle
+        // that gets close leaves the cloud just before the contact. The obstacles seen around
+        // the robot while it navigates (on the ground the window sees the floor) are remembered
+        // in the map frame, in cells of 0.1 m, while the robot is closer than memory_radius_ to
+        // them and for memory_time_ seconds after the last time that they were seen.
+        const double memory_yaw = tf2::getYaw(robot_pose.pose.pose.orientation);
+        const double memory_cos = std::cos(memory_yaw);
+        const double memory_sin = std::sin(memory_yaw);
+        const double memory_x = robot_pose.pose.pose.position.x;
+        const double memory_y = robot_pose.pose.pose.position.y;
+        bool front_blocked = false;
+        bool left_blocked = false;
+        bool right_blocked = false;
+        if (front_stop_ > 0.0) {
+            const rclcpp::Time memory_now = get_node()->now();
+            for (const auto & point : filtered) {
+                if (!std::isfinite(point.x) || !std::isfinite(point.y)) {continue;}
+                const double mx = memory_x + memory_cos * point.x - memory_sin * point.y;
+                const double my = memory_y + memory_sin * point.x + memory_cos * point.y;
+                const long long key = static_cast<long long>(std::llround(mx * 10.0)) * 1000000LL +
+                    static_cast<long long>(std::llround(my * 10.0));
+                near_obstacles_[key] = {mx, my, memory_now};
+            }
+            for (auto it = near_obstacles_.begin(); it != near_obstacles_.end(); ) {
+                const double dx = it->second.x - memory_x;
+                const double dy = it->second.y - memory_y;
+                if (std::hypot(dx, dy) > memory_radius_ ||
+                    (memory_now - it->second.stamp).seconds() > memory_time_)
+                {
+                    it = near_obstacles_.erase(it);
+                    continue;
+                }
+                // In the robot frame: x forward, y left
+                const double fx = memory_cos * dx + memory_sin * dy;
+                const double fy = -memory_sin * dx + memory_cos * dy;
+                if (fx > 0.0 && fx < front_stop_ && std::abs(fy) < safety_radius_) {
+                    front_blocked = true;
+                }
+                if (std::abs(fx) < safety_radius_ && fy > 0.0 && fy < front_stop_) {
+                    left_blocked = true;
+                }
+                if (std::abs(fx) < safety_radius_ && fy < 0.0 && fy > -front_stop_) {
+                    right_blocked = true;
+                }
+                ++it;
+            }
+        }
+
+
         // Limits
 
         double x_offset = 0.0;
@@ -176,11 +234,38 @@ namespace easynav
         double ey = goal_pose.position.y - robot_pose.pose.pose.position.y;
         double ez = goal_pose.position.z - robot_pose.pose.pose.position.z;
         
-        if(std::isfinite(min_xy[1]) && std::isfinite(max_xy[1])){
-            ey_medio_ = ((std::abs(max_xy[1]) - std::abs(min_xy[1])) / 2.0) - robot_pose.pose.pose.position.y; 
+        // Middle of the corridor seen from the robot (the cloud is in the robot frame)
+        if(!filtered.empty() && std::isfinite(min_xy[1]) && std::isfinite(max_xy[1])){
+            ey_medio_ = (max_xy[1] + min_xy[1]) / 2.0;
+        } else {
+            ey_medio_ = 0.0;
         }
 
-        double e_angle = std::atan2(ey, ex);   
+        // The robot heads to the point of the path that is lookahead_ ahead of it, not straight
+        // to the goal: the path goes around the obstacles and the goal may be behind a corner.
+        double tx = ex;
+        double ty = ey;
+        {
+            size_t closest = 0;
+            double closest_distance = std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < path.poses.size(); ++i) {
+                const double d = std::hypot(
+                    path.poses[i].pose.position.x - robot_pose.pose.pose.position.x,
+                    path.poses[i].pose.position.y - robot_pose.pose.pose.position.y);
+                if (d < closest_distance) {closest_distance = d; closest = i;}
+            }
+            size_t target = closest;
+            while (target + 1 < path.poses.size() && std::hypot(
+                    path.poses[target].pose.position.x - robot_pose.pose.pose.position.x,
+                    path.poses[target].pose.position.y - robot_pose.pose.pose.position.y) < lookahead_)
+            {
+                ++target;
+            }
+            tx = path.poses[target].pose.position.x - robot_pose.pose.pose.position.x;
+            ty = path.poses[target].pose.position.y - robot_pose.pose.pose.position.y;
+        }
+
+        double e_angle = std::atan2(ty, tx);
 
         double distance = std::hypot(ex, ey);
 
@@ -189,11 +274,20 @@ namespace easynav
                       std::cos(e_angle - robot_yaw));
 
         
+        // Errors in the robot frame: forward to the goal and sideways to the middle of the corridor
+        double forward_error = distance;
+        double lateral_error = ey_medio_;
+        double lateral_gain = y_gain_;
+
         if( distance < convergence_limit_) {
             RCLCPP_INFO(get_node()->get_logger(), "Goal is near at %lf", distance);
-            eyaw = goal_yaw - robot_yaw;
-            x_offset = -0.1*distance;
-            y_offset = -0.5*ey_medio_;
+            eyaw = std::atan2(std::sin(goal_yaw - robot_yaw), std::cos(goal_yaw - robot_yaw));
+            // Near the goal the robot goes to it: the forward error has a sign (the goal may be
+            // behind the robot) and the lateral error is the one to the goal, not the one to the
+            // middle of the corridor, which may be farther than the goal tolerance.
+            forward_error = std::cos(robot_yaw) * ex + std::sin(robot_yaw) * ey;
+            lateral_error = -std::sin(robot_yaw) * ex + std::cos(robot_yaw) * ey;
+            lateral_gain = x_gain_;
         }
 
         if (std::abs(eyaw) > yaw_limit_ ) {
@@ -214,12 +308,25 @@ namespace easynav
         // Drive straight toward the point in the robot X direction.
         cmd_vel_.header.frame_id = path.header.frame_id;
         cmd_vel_.header.stamp = get_node()->now();
-        cmd_vel_.twist.linear.x = std::clamp(distance * x_gain_ + x_offset,
+        cmd_vel_.twist.linear.x = std::clamp(forward_error * x_gain_ + x_offset,
                                              -vel_lineal_max_,
                                              vel_lineal_max_);
-        cmd_vel_.twist.linear.y = std::clamp(ey_medio_ * y_gain_ + y_offset,
+        cmd_vel_.twist.linear.y = std::clamp(lateral_error * lateral_gain + y_offset,
                                              -vel_lineal_max_,
                                              vel_lineal_max_);
+        // The robot does not move towards an obstacle that is closer than front_stop_
+        if (front_blocked && cmd_vel_.twist.linear.x > 0.0) {
+            RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+                "Obstacle ahead closer than %.2f m: the robot does not go forward", front_stop_);
+            cmd_vel_.twist.linear.x = 0.0;
+        }
+        if ((left_blocked && cmd_vel_.twist.linear.y > 0.0) ||
+            (right_blocked && cmd_vel_.twist.linear.y < 0.0))
+        {
+            RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+                "Obstacle beside closer than %.2f m: the robot does not move sideways", front_stop_);
+            cmd_vel_.twist.linear.y = 0.0;
+        }
         cmd_vel_.twist.linear.z = std::clamp(ez * z_gain_ + z_offset,
                                         -vel_lineal_max_,
                                         vel_lineal_max_);

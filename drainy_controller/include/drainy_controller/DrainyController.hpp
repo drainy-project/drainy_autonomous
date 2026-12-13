@@ -8,6 +8,9 @@
 
 #include <memory>
 #include <vector>
+#include <unordered_map>
+#include <utility>
+#include <limits>
 #include <cmath>
 
 #include "rclcpp/rclcpp.hpp"
@@ -136,6 +139,29 @@ class DrainyController : public ControllerMethodBase
 
     /// Distance (m) to the goal below which the robot switches to final approach mode.
     double convergence_limit_{2.0};
+
+    /// Distance (m) ahead of the robot of the point of the path that it heads to.
+    double lookahead_{1.5};
+
+    /// @brief The robot does not move towards an obstacle closer than this [m]; 0 disables it.
+    double front_stop_{0.8};
+
+    /// @brief The obstacles seen closer than this to the robot are remembered [m].
+    double memory_radius_{4.0};
+
+    /// @brief A remembered obstacle is forgotten this time after it was last seen [s].
+    double memory_time_{60.0};
+
+    /// @brief Obstacle seen around the robot: position in the map frame and last time seen.
+    struct NearObstacle
+    {
+      double x;
+      double y;
+      rclcpp::Time stamp;
+    };
+
+    /// @brief Obstacles seen around the robot, by cell of 0.1 m.
+    std::unordered_map<long long, NearObstacle> near_obstacles_;
 
     /// Estimated lateral error (m) of the robot with respect to the center of the free space.
     double ey_medio_{0.0};

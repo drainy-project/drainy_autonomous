@@ -174,6 +174,39 @@ class DrainyLocalizer : public LocalizerMethodBase
     /// Topic where the external vision pose is published. Empty disables it.
     std::string vision_pose_topic_{"/mavros/mavros/vision_pose/pose"};
 
+    /// Maximum speed (m/s) between two poses sent as external vision; faster jumps of the
+    /// odometry are not sent. 0 disables the check.
+    double vision_max_speed_{1.5};
+
+    /// Distance (m) always allowed between two poses sent as external vision.
+    double vision_jump_margin_{0.15};
+
+    /// Time (s) after which a pose is sent again even if the odometry is still far.
+    double vision_max_reject_time_{3.0};
+
+    /// Stamp and position of the last pose sent as external vision.
+    rclcpp::Time last_vision_stamp_{0, 0, RCL_ROS_TIME};
+    geometry_msgs::msg::Point last_vision_position_;
+    bool has_last_vision_{false};
+
+    /// If true, the odometry sent as external vision is aligned with gravity. The odometry
+    /// starts with the attitude that the robot has on the ground, so without this its frame
+    /// is tilted and a level flight looks like a climb or a descent.
+    bool vision_gravity_align_{true};
+
+    /// Distance (m) from the start of the odometry up to which the alignment is refined.
+    double vision_align_distance_{0.1};
+
+    /// Roll and pitch (rad) of the odometry frame with respect to gravity.
+    double align_roll_{0.0}, align_pitch_{0.0};
+
+    /// Samples used for the alignment, and whether it is final.
+    int align_samples_{0};
+    bool align_frozen_{false};
+
+    /// True once the drone odometry (attitude from the autopilot) has been received.
+    bool has_odom_{false};
+
     /// Last drone odometry message received.
     nav_msgs::msg::Odometry odom_msg_;
 

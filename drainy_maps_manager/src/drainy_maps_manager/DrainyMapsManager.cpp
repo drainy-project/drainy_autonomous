@@ -17,16 +17,16 @@ namespace easynav
 
         node->declare_parameter(plugin_name + ".map_path", map_path_);
         node->declare_parameter(plugin_name + ".map_topic", map_topic_);
-        node->declare_parameter(plugin_name + ".filter_min", filter_min_);
-        node->declare_parameter(plugin_name + ".filter_max", filter_max_);
+        node->declare_parameter(plugin_name + ".slice_below", slice_below_);
+        node->declare_parameter(plugin_name + ".slice_above", slice_above_);
         node->declare_parameter(plugin_name + ".max_lenght", max_lenght_);
         node->declare_parameter(plugin_name + ".resolution", resolution_);
         node->declare_parameter(plugin_name + ".confidence_lenght", confidence_lenght_);
 
         node->get_parameter(plugin_name + ".map_path", map_path_);
         node->get_parameter(plugin_name + ".map_topic", map_topic_);
-        node->get_parameter(plugin_name + ".filter_min", filter_min_);
-        node->get_parameter(plugin_name + ".filter_max", filter_max_);
+        node->get_parameter(plugin_name + ".slice_below", slice_below_);
+        node->get_parameter(plugin_name + ".slice_above", slice_above_);
         node->get_parameter(plugin_name + ".max_lenght", max_lenght_);
         node->get_parameter(plugin_name + ".resolution", resolution_);
         node->get_parameter(plugin_name + ".confidence_lenght", confidence_lenght_);
@@ -43,7 +43,8 @@ namespace easynav
 
         incoming_pc2_map_sub_ = node->create_subscription<sensor_msgs::msg::PointCloud2>(
             map_topic_,
-            rclcpp::QoS(100),
+            // Each message is the whole map: only the last one is needed
+            rclcpp::QoS(1),
             [&](sensor_msgs::msg::PointCloud2::ConstSharedPtr raw_msg) {
 
                 pc2_map_msg_ = *raw_msg;
@@ -53,13 +54,39 @@ namespace easynav
                 pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_filtered(new pcl::PointCloud<pcl::PointXYZ>());
                 pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>());
                 pcl::fromROSMsg(pc2_map_msg_, *cloud);
+
+                // The cloud comes in the frame of the odometry that builds it: take it to the map
+                const std::string & cloud_frame = pc2_map_msg_.header.frame_id;
+                if (!cloud_frame.empty() && cloud_frame != tf_info.map_frame) {
+                    geometry_msgs::msg::TransformStamped cloud_tf;
+                    try {
+                        cloud_tf = RTTFBuffer::getInstance()->lookupTransform(
+                            tf_info.map_frame, cloud_frame, tf2::TimePointZero);
+                    } catch (const tf2::TransformException & ex) {
+                        RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
+                            "No transform from %s to %s: %s", cloud_frame.c_str(),
+                            tf_info.map_frame.c_str(), ex.what());
+                        return;
+                    }
+                    Eigen::Affine3f to_map = Eigen::Affine3f::Identity();
+                    to_map.translate(Eigen::Vector3f(
+                        cloud_tf.transform.translation.x, cloud_tf.transform.translation.y,
+                        cloud_tf.transform.translation.z));
+                    to_map.rotate(Eigen::Quaternionf(
+                        cloud_tf.transform.rotation.w, cloud_tf.transform.rotation.x,
+                        cloud_tf.transform.rotation.y, cloud_tf.transform.rotation.z));
+                    pcl::transformPointCloud(*cloud, *cloud, to_map);
+                }
+
                 pcl::PassThrough<pcl::PointXYZ> pass;
                 pass.setInputCloud(cloud);
                 pass.setFilterFieldName("z");
                 double drone_altitude = pose_.position.z;
+                // Band around the flight altitude. It is not a factor of the altitude: that band
+                // has no thickness when the altitude is close to zero and is empty below zero.
                 pass.setFilterLimits(
-                    static_cast<float>(drone_altitude * filter_min_),
-                    static_cast<float>(drone_altitude * filter_max_));
+                    static_cast<float>(drone_altitude - slice_below_),
+                    static_cast<float>(drone_altitude + slice_above_));
                 pass.filter(*cloud_filtered);
                 pcl::toROSMsg(*cloud_filtered, *msg);
                 msg->header.frame_id = tf_info.map_frame;

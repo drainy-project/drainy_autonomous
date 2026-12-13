@@ -222,8 +222,9 @@ DrainyPlanner::a_star_path(
   int width = map.width();
   int height = map.height();
 
-  auto [sx, sy] = map.metric_to_cell(start.position.x, start.position.y);
-  auto [gx, gy] = map.metric_to_cell(goal.position.x, goal.position.y);
+  // Cells of the occupancy map (the same indices that the maps manager fills)
+  auto [sx, sy] = map.world_metric_to_cell(start.position.x, start.position.y);
+  auto [gx, gy] = map.world_metric_to_cell(goal.position.x, goal.position.y);
 
   RCLCPP_DEBUG(get_node()->get_logger(), "Path from (%d, %d) ->  (%d, %d)",
     sx, sy, gx, gy);
@@ -239,6 +240,26 @@ DrainyPlanner::a_star_path(
 
   double min_clearance = (robot_radius_ + clearance_distance_) / resolution;
 
+  // Cells that the robot cannot cross: the obstacles and the cells closer to them than the
+  // robot radius plus the clearance. The start and the goal are always allowed.
+  std::vector<uint8_t> blocked(static_cast<size_t>(width) * height, 0);
+  const int rad = static_cast<int>(std::ceil(min_clearance));
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      if (map.get_data(idx(x, y)) != 100) {continue;}
+      for (int dy = -rad; dy <= rad; ++dy) {
+        for (int dx = -rad; dx <= rad; ++dx) {
+          const int nx = x + dx;
+          const int ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= width || ny >= height) {continue;}
+          if (hypot(dx, dy) <= min_clearance) {blocked[idx(nx, ny)] = 1;}
+        }
+      }
+    }
+  }
+  if (sx >= 0 && sy >= 0 && sx < width && sy < height) {blocked[idx(sx, sy)] = 0;}
+  if (gx >= 0 && gy >= 0 && gx < width && gy < height) {blocked[idx(gx, gy)] = 0;}
+
   while (!open.empty()) {
     auto current = open.top();
     open.pop();
@@ -250,7 +271,7 @@ DrainyPlanner::a_star_path(
       int ny = current.y + dy;
       if (nx < 0 || ny < 0 || nx >= width || ny >= height) {continue;}
 
-      //if (!isFreeWithClearance(map, nx, ny, min_clearance)) {continue;}
+      if (blocked[idx(nx, ny)]) {continue;}
 
       double new_cost = cost_so_far[idx(current.x, current.y)] + hypot(dx, dy);
       int nid = idx(nx, ny);
@@ -269,7 +290,7 @@ DrainyPlanner::a_star_path(
   while (came_from.find(idx(cx, cy) ) != came_from.end()) {
     geometry_msgs::msg::Pose pose;
 
-    auto [px, py] = map.cell_to_metric(cx, cy);
+    auto [px, py] = map.world_cell_to_metric(cx, cy);
     pose.position.x = px;
     pose.position.y = py;
     pose.position.z = map_height;
@@ -283,6 +304,13 @@ DrainyPlanner::a_star_path(
     std::tie(cx, cy) = came_from[idx(cx, cy)];
   }
   std::reverse(path.begin(), path.end());
+
+  // The path ends at the goal itself, not at the corner of its cell: the goal tolerance is
+  // not much bigger than a cell.
+  if (!path.empty()) {
+    path.back().position.x = goal.position.x;
+    path.back().position.y = goal.position.y;
+  }
 
   if (path.empty()) {
     /// TO DO - Quitar cuando tengamos el explorer

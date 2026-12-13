@@ -1,5 +1,6 @@
 // Copyright 2026 Intelligent Robotics Lab
 
+#include <algorithm>
 #include "drainy_common/DrainyMap.hpp"
 
 namespace easynav
@@ -92,6 +93,13 @@ DrainyMap::from_pc2(const sensor_msgs::msg::PointCloud2 msg,
   double confidence_lenght)
 {
   auto [px, py] = world_metric_to_cell(pose.position.x, pose.position.y);
+  const int w = static_cast<int>(width_);
+  const int h = static_cast<int>(height_);
+  auto inside = [&](int x, int y) {return x >= 0 && y >= 0 && x < w && y < h;};
+
+  // First, the cells with points: they are the obstacles of this cloud
+  std::vector<uint8_t> obstacle(data_.size(), 0);
+  std::vector<std::pair<int, int>> obstacle_cells;
   for (sensor_msgs::PointCloud2ConstIterator<float> iter_x(msg, "x"),
       iter_y(msg, "y"), iter_z(msg, "z");
       iter_x != iter_x.end(); ++iter_x, ++iter_y, ++iter_z)
@@ -101,21 +109,49 @@ DrainyMap::from_pc2(const sensor_msgs::msg::PointCloud2 msg,
     }
 
     auto [gx, gy] = world_metric_to_cell(*iter_x, *iter_y);
+    if (inside(gx, gy) && !obstacle[gy * w + gx]) {
+      obstacle[gy * w + gx] = 1;
+      obstacle_cells.push_back({gx, gy});
+    }
+  }
 
-    auto ray_cells = ray_trace(px, py, gx, gy);
-    
-    for (auto [cx, cy] : ray_cells) {
-      if ((cx >= 0) && (cx < width_) && (cy >= 0) && (cy < height_)) {
-        int index = cy * width_ + cx;
-        data_[index] = 0;
+  // The cloud is the whole map around the robot: inside the area that it covers, a cell that
+  // was an obstacle and has no points now is not one anymore (it was seen from another
+  // altitude, as the floor before the takeoff). Outside that area the obstacles are kept.
+  if (!obstacle_cells.empty()) {
+    int min_x = w, max_x = -1, min_y = h, max_y = -1;
+    for (auto [gx, gy] : obstacle_cells) {
+      min_x = std::min(min_x, gx);
+      max_x = std::max(max_x, gx);
+      min_y = std::min(min_y, gy);
+      max_y = std::max(max_y, gy);
+    }
+    for (int y = min_y; y <= max_y; ++y) {
+      for (int x = min_x; x <= max_x; ++x) {
+        if (data_[y * w + x] == 100 && !obstacle[y * w + x]) {data_[y * w + x] = 255;}
       }
     }
+  }
 
-    if ((gx < width_) && (gy < height_)) {
-      int index = gy * width_ + gx;
-      data_[index] = 100;
+  // Then, the free space between the robot and each obstacle. A ray stops at the first
+  // obstacle that it finds, so the cells behind a wall are not marked as free and the
+  // obstacles are not erased by the rays that go to farther points.
+  for (auto [gx, gy] : obstacle_cells) {
+    auto ray_cells = ray_trace(px, py, gx, gy);
+    int last_x = px, last_y = py;
+    for (auto [cx, cy] : ray_cells) {
+      if (!inside(cx, cy) || obstacle[cy * w + cx]) {break;}
+      // Diagonal step between two obstacles: the ray would slip through the wall
+      if (cx != last_x && cy != last_y && inside(cx, last_y) && inside(last_x, cy) &&
+        obstacle[last_y * w + cx] && obstacle[cy * w + last_x]) {break;}
+      data_[cy * w + cx] = 0;
+      last_x = cx;
+      last_y = cy;
     }
+  }
 
+  for (auto [gx, gy] : obstacle_cells) {
+    data_[gy * w + gx] = 100;
   }
   
   // for (int i = 0; i < static_cast<int>(confidence_lenght / resolution_); ++i){

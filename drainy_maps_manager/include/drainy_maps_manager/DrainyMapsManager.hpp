@@ -29,6 +29,9 @@
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
+#include <pcl/common/transforms.h>
+#include "tf2/exceptions.h"
+#include "geometry_msgs/msg/transform_stamped.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "geometry_msgs/msg/pose.hpp"
@@ -112,11 +115,11 @@ namespace easynav
         /// Service that saves the last received point cloud map as a PCD file in map_path_.
         rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr savemap_srv_;
 
-        /// Lower altitude limit, as a factor of the robot altitude, for the point cloud filter.
-        double filter_min_ {0.95};
+        /// Thickness (m) below the robot altitude of the slice of the point cloud used for the map.
+        double slice_below_ {0.2};
 
-        /// Upper altitude limit, as a factor of the robot altitude, for the point cloud filter.
-        double filter_max_ {1.05};
+        /// Thickness (m) above the robot altitude of the slice of the point cloud used for the map.
+        double slice_above_ {0.3};
 
         /// Resolution of the occupancy map (m / cell).
         double resolution_{0.25};
