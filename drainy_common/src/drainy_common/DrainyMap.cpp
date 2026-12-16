@@ -135,8 +135,10 @@ DrainyMap::from_pc2(const sensor_msgs::msg::PointCloud2 msg,
 
   // Then, the free space between the robot and each obstacle. A ray stops at the first
   // obstacle that it finds, so the cells behind a wall are not marked as free and the
-  // obstacles are not erased by the rays that go to farther points.
+  // obstacles are not erased by the rays that go to farther points. With the robot outside the
+  // map there is nothing to trace, and a ray from a very far position would take seconds.
   for (auto [gx, gy] : obstacle_cells) {
+    if (!inside(px, py)) {break;}
     auto ray_cells = ray_trace(px, py, gx, gy);
     int last_x = px, last_y = py;
     for (auto [cx, cy] : ray_cells) {
