@@ -18,21 +18,60 @@ namespace easynav
         node->declare_parameter(plugin_name + ".y_gain", y_gain_);
         node->declare_parameter(plugin_name + ".z_gain", z_gain_);
         node->declare_parameter(plugin_name + ".yaw_gain", yaw_gain_);
+        node->declare_parameter(plugin_name + ".detection_limit", detection_limit_);
         node->declare_parameter(plugin_name + ".safety_radius", safety_radius_);
+        node->declare_parameter(plugin_name + ".safety_vertical", safety_vertical_);
+        node->declare_parameter(plugin_name + ".avoidance_vel", avoidance_vel_);
+        node->declare_parameter(plugin_name + ".front_stop", front_stop_);
+        node->declare_parameter(plugin_name + ".memory_radius", memory_radius_);
+        node->declare_parameter(plugin_name + ".memory_time", memory_time_);
+        node->declare_parameter(plugin_name + ".max_linear_vel", vel_lineal_max_);
+        node->declare_parameter(plugin_name + ".max_vertical_vel", vel_vertical_max_);
         node->declare_parameter(plugin_name + ".max_angular_vel", vel_angular_max_);
         node->declare_parameter(plugin_name + ".yaw_limit", yaw_limit_);
         node->declare_parameter(plugin_name + ".lookahead", lookahead_);
-        node->declare_parameter(plugin_name + ".front_stop", front_stop_);
+        node->declare_parameter(plugin_name + ".convergence_limit", convergence_limit_);
 
         node->get_parameter(plugin_name + ".x_gain", x_gain_);
         node->get_parameter(plugin_name + ".y_gain", y_gain_);
         node->get_parameter(plugin_name + ".z_gain", z_gain_);
         node->get_parameter(plugin_name + ".yaw_gain", yaw_gain_);
+        node->get_parameter(plugin_name + ".detection_limit", detection_limit_);
         node->get_parameter(plugin_name + ".safety_radius", safety_radius_);
+        node->get_parameter(plugin_name + ".safety_vertical", safety_vertical_);
+        node->get_parameter(plugin_name + ".avoidance_vel", avoidance_vel_);
+        node->get_parameter(plugin_name + ".front_stop", front_stop_);
+        node->get_parameter(plugin_name + ".memory_radius", memory_radius_);
+        node->get_parameter(plugin_name + ".memory_time", memory_time_);
+        node->get_parameter(plugin_name + ".max_linear_vel", vel_lineal_max_);
+        node->get_parameter(plugin_name + ".max_vertical_vel", vel_vertical_max_);
         node->get_parameter(plugin_name + ".max_angular_vel", vel_angular_max_);
         node->get_parameter(plugin_name + ".yaw_limit", yaw_limit_);
         node->get_parameter(plugin_name + ".lookahead", lookahead_);
-        node->get_parameter(plugin_name + ".front_stop", front_stop_);
+        node->get_parameter(plugin_name + ".convergence_limit", convergence_limit_);
+
+        // A negative limit would invert std::clamp (undefined behaviour) or the safety checks
+        const std::vector<std::pair<const char *, double *>> limits = {
+            {"detection_limit", &detection_limit_}, {"safety_radius", &safety_radius_},
+            {"safety_vertical", &safety_vertical_}, {"avoidance_vel", &avoidance_vel_},
+            {"front_stop", &front_stop_}, {"memory_radius", &memory_radius_},
+            {"memory_time", &memory_time_}, {"max_linear_vel", &vel_lineal_max_},
+            {"max_vertical_vel", &vel_vertical_max_}, {"max_angular_vel", &vel_angular_max_},
+            {"yaw_limit", &yaw_limit_}, {"lookahead", &lookahead_},
+            {"convergence_limit", &convergence_limit_}};
+        for (const auto & [name, value] : limits) {
+            if (!std::isfinite(*value) || *value < 0.0) {
+                RCLCPP_ERROR(node->get_logger(), "%s.%s is %f: it must be 0 or positive; 0 is used",
+                    plugin_name.c_str(), name, *value);
+                *value = 0.0;
+            }
+        }
+
+        RCLCPP_INFO(node->get_logger(),
+            "%s: safety_radius %.2f m, safety_vertical %.2f m, front_stop %.2f m, "
+            "max_linear_vel %.2f m/s, max_vertical_vel %.2f m/s, max_angular_vel %.2f rad/s",
+            plugin_name.c_str(), safety_radius_, safety_vertical_, front_stop_,
+            vel_lineal_max_, vel_vertical_max_, vel_angular_max_);
 
         cloud_h_pub_ = node->create_publisher<sensor_msgs::msg::PointCloud2>(
             node->get_name() + std::string("/") + plugin_name + "/cloud_detection/horizontal", 
@@ -190,26 +229,26 @@ namespace easynav
         
         if(std::abs(min_z[2] - robot_pose.pose.pose.position.z) < safety_vertical_) {
             RCLCPP_WARN(get_node()->get_logger(), "Imminent Collision Detected in Z min level:= %lf", min_z[2]);
-            z_offset = 0.5;
+            z_offset = avoidance_vel_;
         }
         if(std::abs(max_z[2] - robot_pose.pose.pose.position.z) < safety_vertical_) {
             RCLCPP_WARN(get_node()->get_logger(), "Imminent Collision Detected in Z max level:= %lf", max_z[2]);
-            z_offset = -0.5;
+            z_offset = -avoidance_vel_;
         }
 
         if(std::abs(min_xy[0]) < safety_radius_) {
             RCLCPP_WARN(get_node()->get_logger(), "Imminent Collision Detected in X := %lf", min_xy[0]);
-            x_offset = -0.5;
+            x_offset = -avoidance_vel_;
         }
         if(0 < min_xy[1] && min_xy[1] < safety_radius_) {
             RCLCPP_WARN(get_node()->get_logger(), "Imminent Collision Detected in Y := %lf", min_xy[1]);
-            x_offset = -0.5;
-            y_offset = -0.5;
+            x_offset = -avoidance_vel_;
+            y_offset = -avoidance_vel_;
         }
         if(-safety_radius_ < min_xy[1] && min_xy[1] < 0.0) {
             RCLCPP_WARN(get_node()->get_logger(), "Imminent Collision Detected in Y := %lf", min_xy[1]);
-            x_offset = -0.5;
-            y_offset = 0.5;
+            x_offset = -avoidance_vel_;
+            y_offset = avoidance_vel_;
         }
 
         const auto & goal_pose = path.poses.back().pose;
@@ -328,8 +367,8 @@ namespace easynav
             cmd_vel_.twist.linear.y = 0.0;
         }
         cmd_vel_.twist.linear.z = std::clamp(ez * z_gain_ + z_offset,
-                                        -vel_lineal_max_,
-                                        vel_lineal_max_);
+                                        -vel_vertical_max_,
+                                        vel_vertical_max_);
         const double angular_velocity = eyaw * yaw_gain_;
         cmd_vel_.twist.angular.z = std::clamp(angular_velocity,
                                                 -vel_angular_max_,

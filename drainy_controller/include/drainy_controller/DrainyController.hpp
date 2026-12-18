@@ -69,7 +69,8 @@ class DrainyController : public ControllerMethodBase
     /**
      * @brief Initializes the controller plugin.
      *
-     * Declares and reads the plugin parameters (gains and safety radius) and
+     * Declares and reads the plugin parameters (gains, safety distances and velocity
+     * limits) and
      * creates the publishers for the horizontal and vertical detection clouds.
      */
     void on_initialize() override;
@@ -120,7 +121,7 @@ class DrainyController : public ControllerMethodBase
     double yaw_gain_{0.8};
 
     /// Maximum range (m) of the points used for obstacle detection. Tuned for the RealSense camera.
-    double detection_limit_{3.5}; // For realsense
+    double detection_limit_{3.5};
 
     /// Horizontal distance (m) below which an obstacle is considered an imminent collision.
     double safety_radius_{1.0};
@@ -128,8 +129,14 @@ class DrainyController : public ControllerMethodBase
     /// Vertical distance (m) below which an obstacle is considered an imminent collision.
     double safety_vertical_{0.3};
 
-    /// Maximum linear velocity (m/s) allowed on each axis.
+    /// Velocity (m/s) added away from an obstacle closer than safety_radius_ or safety_vertical_.
+    double avoidance_vel_{0.5};
+
+    /// Maximum horizontal linear velocity (m/s) allowed on X and on Y.
     double vel_lineal_max_{0.5};
+
+    /// Maximum vertical velocity (m/s) allowed on Z.
+    double vel_vertical_max_{0.5};
 
     /// Maximum angular velocity (rad/s) allowed around the Z axis.
     double vel_angular_max_{1.0};

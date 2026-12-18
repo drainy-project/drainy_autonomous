@@ -51,6 +51,7 @@ namespace easynav
         node->declare_parameter(plugin_name + ".vision_source_topic", vision_source_topic_);
         node->declare_parameter(plugin_name + ".vision_pose_topic", vision_pose_topic_);
         node->declare_parameter(plugin_name + ".vision_max_speed", vision_max_speed_);
+        node->declare_parameter(plugin_name + ".vision_jump_margin", vision_jump_margin_);
         node->declare_parameter(plugin_name + ".vision_max_reject_time", vision_max_reject_time_);
         node->declare_parameter(plugin_name + ".vision_gravity_align", vision_gravity_align_);
 
@@ -62,6 +63,7 @@ namespace easynav
         node->get_parameter(plugin_name + ".vision_source_topic", vision_source_topic_);
         node->get_parameter(plugin_name + ".vision_pose_topic", vision_pose_topic_);
         node->get_parameter(plugin_name + ".vision_max_speed", vision_max_speed_);
+        node->get_parameter(plugin_name + ".vision_jump_margin", vision_jump_margin_);
         node->get_parameter(plugin_name + ".vision_max_reject_time", vision_max_reject_time_);
         node->get_parameter(plugin_name + ".vision_gravity_align", vision_gravity_align_);
 
